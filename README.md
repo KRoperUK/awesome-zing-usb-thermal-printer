@@ -164,11 +164,32 @@ Everything is in millimetres; the only number that usually needs changing is
 | `head_offset_mm` | Tear bar to print head. |
 | `margin_mm` | Blank border kept inside the label. |
 | `max_dpi` | Render ceiling, however small the page. |
+| `layout` | `full` (one page per label) or `half` (two pages per label). |
 
 Point `ZING_ESCPOS_CONFIG` at a different file to override the location.
 
 Wrong `pitch_mm` is the single most common way to get drift, and it looks like a
 mechanical fault rather than a config error.
+
+## Two pages on one label
+
+By default each page gets its own label. With `layout = half`, two pages share
+one label instead: page 1 in the top half, page 2 in the bottom.
+
+```bash
+lp -d Zing -o zingLayout=half two-page.pdf     # one label, two halves
+lp -d Zing two-page.pdf                        # two labels, one page each
+```
+
+It has to work this way. The printer has no gap sensor, so it advances exactly
+what it is sent — two halves can only share a label if they arrive in the same
+job. Half mode halves the height each page may use, so both pages are scaled
+down to fit: a 100 × 150 mm page renders at about 135 dpi instead of 278.
+
+The halves are stacked, not side by side, because the tear bar and the 104 mm
+backing make a side-by-side layout impossible to register reliably.
+
+An odd page count leaves the last label's bottom half blank.
 
 ## Clients
 

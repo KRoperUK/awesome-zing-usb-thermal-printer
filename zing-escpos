@@ -44,7 +44,13 @@ DEFAULTS = {
     "head_offset_mm": 10.0,  # tear bar to print head, measured on the hardware
     "margin_mm": 2.0,
     "max_dpi": 600.0,
+    # One page per label, or two pages sharing one label as halves.
+    "layout": "full",
 }
+
+# Settings whose value is a word rather than a number.
+WORD_SETTINGS = {"layout"}
+LAYOUTS = {"full", "half"}
 
 PAGE_FALLBACK_PT = (283.0, 425.0)
 
@@ -60,6 +66,13 @@ class Geometry:
         self.head_dots = int(values["head_dots"])
         self.max_dpi = float(values["max_dpi"])
 
+        layout = str(values["layout"]).strip().lower()
+        if layout not in LAYOUTS:
+            raise ValueError("layout must be one of: %s" % ", ".join(sorted(LAYOUTS)))
+        self.layout = layout
+        # A half layout fits two pages on one label, so each page gets half the height.
+        self.page_split = 2 if layout == "half" else 1
+
         scale = self.head_dpi / 25.4
         # A row must be a whole number of bytes.
         width = int(round(float(values["label_width_mm"]) * scale))
@@ -69,6 +82,10 @@ class Geometry:
         self.offset_dots = int(round(float(values["head_offset_mm"]) * scale))
         self.margin_dots = int(round(float(values["margin_mm"]) * scale))
         self.usable_dots = self.pitch_dots - self.offset_dots
+        # The height one page may occupy, and the area its content is centred in.
+        # Round up so the slots between them still cover every usable row; a half
+        # layout must not silently drop the last row of the label.
+        self.quadrant_dots = -(-self.usable_dots // self.page_split)
 
         if self.head_dots % 8:
             raise ValueError("head_dots must be a multiple of 8")
@@ -80,6 +97,8 @@ class Geometry:
             raise ValueError("head_offset_mm must be smaller than pitch_mm")
         if self.usable_dots <= 2 * self.margin_dots:
             raise ValueError("label_height_mm with head_offset_mm leaves no printable area")
+        if self.quadrant_dots <= 2 * self.margin_dots:
+            raise ValueError("a page of the chosen layout leaves no printable area")
 
     @property
     def bytes_per_row(self):
@@ -105,6 +124,9 @@ def load_config(path=None, env=None):
             key, value = (part.strip() for part in line.split("=", 1))
             if key not in DEFAULTS:
                 sys.stderr.write("zing-escpos: %s:%d: unknown key %r\n" % (path, lineno, key))
+                continue
+            if key in WORD_SETTINGS:
+                values[key] = value
                 continue
             try:
                 values[key] = float(value)
@@ -150,7 +172,7 @@ def render_dpi(geom, width_pt, height_pt):
         # label's own resolution rather than dividing by zero.
         return geom.head_dpi
     usable_short = geom.label_width_dots - 2 * geom.margin_dots
-    usable_long = geom.usable_dots - 2 * geom.margin_dots
+    usable_long = geom.quadrant_dots - 2 * geom.margin_dots
     return min(usable_short / shortest, usable_long / longest, geom.max_dpi)
 
 
@@ -176,16 +198,22 @@ def fit(geom, bits, width, height):
     return bits, width, height
 
 
-def to_canvas(geom, bits, width, height):
-    """Centre the bitmap on the reachable label area; the rest of the pitch stays blank."""
+def to_canvas(geom, bits, width, height, slot=0):
+    """Centre the bitmap in one page slot; the rest of the pitch stays blank.
+
+    A full layout has a single slot covering the whole label. A half layout has two:
+    slot 0 is the top half, slot 1 the bottom, so two pages share one label.
+    """
     src_bpr = (width + 7) // 8
     out_bpr = geom.bytes_per_row
     canvas = bytearray(out_bpr * geom.pitch_dots)
     off_x = (geom.head_dots - width) // 2
-    off_y = geom.offset_dots + (geom.usable_dots - height) // 2
+    slot_top = geom.offset_dots + slot * geom.quadrant_dots
+    off_y = slot_top + (geom.quadrant_dots - height) // 2
+    limit = min(slot_top + geom.quadrant_dots, geom.pitch_dots)
     for sy in range(height):
         dy = sy + off_y
-        if not geom.offset_dots <= dy < geom.pitch_dots:
+        if not slot_top <= dy < limit:
             continue
         row = bits[sy * src_bpr : sy * src_bpr + src_bpr]
         for sx in range(width):
@@ -212,20 +240,61 @@ def build_frame(geom, canvas):
     return bytes(frame)
 
 
-def emit(geom, path, out, copies=1):
-    width, height, bits = read_pbm(path)
+def draw_page(geom, page, slot):
+    width, height, bits = read_pbm(page)
     bits, width, height = fit(geom, bits, width, height)
-    frame = build_frame(geom, to_canvas(geom, bits, width, height))
-    # The PPD declares cupsManualCopies, so CUPS hands the count to us and will
-    # not repeat the output itself. Ignoring it silently loses copies.
-    for _ in range(copies):
-        out.write(frame)
+    return to_canvas(geom, bits, width, height, slot)
+
+
+def emit(geom, pages, out, copies=1):
+    """Write one label per group of pages. A half layout pairs two pages per label."""
+    for start in range(0, len(pages), geom.page_split):
+        group = pages[start : start + geom.page_split]
+        canvas = draw_page(geom, group[0], 0)
+        if len(group) > 1:
+            # Combine the halves. A lone final page leaves the other half blank.
+            other = draw_page(geom, group[1], 1)
+            canvas = bytes(a | b for a, b in zip(canvas, other))
+        frame = build_frame(geom, canvas)
+        # The PPD declares cupsManualCopies, so CUPS hands the count to us and will
+        # not repeat the output itself. Ignoring it silently loses copies.
+        for _ in range(copies):
+            out.write(frame)
+
+
+def parse_options(argv):
+    """Read key=value job options from a CUPS filter's argv[5].
+
+    A Python filter's argv is shifted one from the shell contract: sys.argv[0] is the
+    script path, so CUPS's $4 (copies) is argv[4], $5 (options) is argv[5] and $6
+    (the file) is argv[6]. Options arrive space separated, and only those given on the
+    job appear: PPD defaults are not forwarded, so the PPD's own default is mirrored
+    in DEFAULTS for a plain `lp` to behave the same way.
+    """
+    options = {}
+    if len(argv) > 5:
+        for token in argv[5].split():
+            if "=" in token:
+                key, value = token.split("=", 1)
+                options[key.lower()] = value
+    return options
+
+
+def resolve_layout(values, options):
+    """Pick the layout: job option, then config file, then the default."""
+    requested = options.get("zinglayout")
+    if requested is None:
+        return str(values["layout"]).strip().lower()
+    return requested.strip().lower()
 
 
 def main(argv=None, env=None):
     argv = sys.argv if argv is None else argv
+    options = parse_options(argv)
     try:
-        geom = Geometry(load_config(env=env))
+        values = load_config(env=env)
+        values["layout"] = resolve_layout(values, options)
+        geom = Geometry(values)
     except (ValueError, KeyError) as exc:
         sys.stderr.write("zing-escpos: bad configuration: %s\n" % exc)
         return 1
@@ -279,8 +348,7 @@ def run(geom, source, tmpdir, copies=1):
         return 1
 
     out = sys.stdout.buffer
-    for page in pages:
-        emit(geom, page, out, copies)
+    emit(geom, pages, out, copies)
     out.flush()
     return 0
 

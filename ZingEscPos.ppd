@@ -55,6 +55,13 @@
 *Resolution 300dpi/300 dpi: "<</HWResolution[300 300]>>setpagedevice"
 *CloseUI: *Resolution
 
+*OpenUI *zingLayout/Label layout: PickOne
+*OrderDependency: 20 AnySetup *zingLayout
+*DefaultzingLayout: full
+*zingLayout full/One page per label: ""
+*zingLayout half/Two pages per label: ""
+*CloseUI: *zingLayout
+
 *DefaultFont: Courier
 *Font Courier: Standard "(002.004S)" Standard ROM
 

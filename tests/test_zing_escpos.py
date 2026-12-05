@@ -305,9 +305,9 @@ def test_emit_repeats_the_frame_for_each_copy(zing, geom, tmp_path):
     pbm(page, geom.label_width_dots, geom.label_dots)
 
     out = io.BytesIO()
-    zing.emit(geom, str(page), out, copies=3)
+    zing.emit(geom, [str(page)], out, copies=3)
     one = io.BytesIO()
-    zing.emit(geom, str(page), one, copies=1)
+    zing.emit(geom, [str(page)], one, copies=1)
 
     label = one.getvalue()
     assert label, "one copy should write a frame"
@@ -321,3 +321,116 @@ def test_page_with_no_area_does_not_divide_by_zero(zing, geom):
     # A malformed PDF can report a zero-sized page; that used to raise.
     assert zing.render_dpi(geom, 0.0, 0.0) == geom.head_dpi
     assert zing.render_dpi(geom, 0.0, 800.0) == geom.head_dpi
+
+
+# --- half layout ----------------------------------------------------------
+
+
+def half_geom(zing):
+    return zing.Geometry(dict(zing.DEFAULTS, layout="half"))
+
+
+def test_half_layout_covers_the_whole_usable_height(zing, geom):
+    half = half_geom(zing)
+    assert half.page_split == 2
+    # The slots between them must cover every usable row: an off-by-one here
+    # silently drops the last row of the label.
+    assert half.quadrant_dots * 2 >= half.usable_dots
+    assert half.quadrant_dots * 2 - half.usable_dots < half.page_split
+    assert geom.page_split == 1
+
+
+def test_half_layout_slots_do_not_overlap(zing):
+    half = half_geom(zing)
+    top = range(half.offset_dots, half.offset_dots + half.quadrant_dots)
+    bottom = range(half.offset_dots + half.quadrant_dots, half.offset_dots + half.usable_dots)
+    assert not set(top) & set(bottom), "the two halves must not share rows"
+
+
+def test_half_layout_scales_a_page_to_half_height(zing, geom):
+    half = half_geom(zing)
+    # The same page must render smaller in half mode, because it only gets half
+    # the label height to fit into.
+    assert zing.render_dpi(half, 283.0, 425.0) < zing.render_dpi(geom, 283.0, 425.0)
+
+
+def test_two_pages_make_one_label_in_half_mode(zing, tmp_path):
+    import io
+
+    half = half_geom(zing)
+    pages = []
+    for name in ("a", "b"):
+        page = tmp_path / f"{name}.pbm"
+        pbm(page, half.label_width_dots, half.quadrant_dots, fill=(0, 0, 200, 10))
+        pages.append(str(page))
+
+    both = io.BytesIO()
+    zing.emit(half, pages, both)
+    first = io.BytesIO()
+    zing.emit(half, [pages[0]], first)
+
+    # One label, not two.
+    assert len(both.getvalue()) == len(first.getvalue())
+    # And the second page must actually have landed: same size, different content.
+    assert both.getvalue() != first.getvalue(), "the bottom half should not be blank"
+
+
+def test_full_layout_gives_one_label_per_page(zing, geom, tmp_path):
+    import io
+
+    pages = []
+    for name in ("a", "b"):
+        page = tmp_path / f"{name}.pbm"
+        pbm(page, geom.label_width_dots, geom.label_dots)
+        pages.append(str(page))
+
+    out = io.BytesIO()
+    zing.emit(geom, pages, out)
+
+    one = io.BytesIO()
+    zing.emit(geom, [pages[0]], one)
+    assert out.getvalue() == one.getvalue() * 2
+
+
+def test_odd_page_count_leaves_the_other_half_blank(zing, tmp_path):
+    import io
+
+    half = half_geom(zing)
+    pages = []
+    for name in ("a", "b", "c"):
+        page = tmp_path / f"{name}.pbm"
+        pbm(page, half.label_width_dots, half.quadrant_dots)
+        pages.append(str(page))
+
+    out = io.BytesIO()
+    zing.emit(half, pages, out)
+    # Three pages at two per label is two labels, the last half empty.
+    assert len(out.getvalue()) == len(zing.build_frame(half, zing.to_canvas(half, b"", 0, 0))) * 2
+
+
+def test_job_option_overrides_the_config(zing):
+    values = dict(zing.DEFAULTS, layout="full")
+    assert zing.resolve_layout(values, {}) == "full"
+    assert zing.resolve_layout(values, {"zinglayout": "half"}) == "half"
+    # Case and padding from a print dialog must not matter.
+    assert zing.resolve_layout(values, {"zinglayout": " Half "}) == "half"
+
+
+def test_job_options_are_read_from_argv(zing):
+    # A Python filter's argv is shifted one: CUPS's $5 options land at argv[5].
+    argv = ["z", "42", "lp", "doc.pdf", "2", "zingLayout=half number-up=1", "/tmp/job.pdf"]
+    assert zing.parse_options(argv) == {"zinglayout": "half", "number-up": "1"}
+    assert zing.parse_options(["z", "42", "lp", "doc.pdf", "1", "", "/tmp/job.pdf"]) == {}
+
+
+def test_a_bad_layout_name_is_rejected(zing):
+    with pytest.raises(ValueError):
+        zing.Geometry(dict(zing.DEFAULTS, layout="sideways"))
+
+
+def test_layout_can_be_set_in_the_config(zing, tmp_path):
+    conf = tmp_path / "zing.conf"
+    conf.write_text("layout = half\n", encoding="utf-8")
+    values = zing.load_config(str(conf), env={})
+    assert values["layout"] == "half"
+    assert zing.Geometry(values).page_split == 2

@@ -30,3 +30,10 @@ margin_mm = 2
 
 # Never render above this, however small the page is.
 max_dpi = 600
+
+# How pages go onto labels.
+#   full = one page per label (each job advances one whole label)
+#   half = two pages per label, stacked: slot 0 is the top half, slot 1 the bottom
+# A half job whose page count is odd leaves the last label's bottom half blank.
+# Can be overridden per job: lp -o zingLayout=half
+layout = full
