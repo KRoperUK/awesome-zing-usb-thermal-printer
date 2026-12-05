@@ -55,11 +55,12 @@ class Geometry:
     """Everything the filter needs, converted from millimetres to dots."""
 
     def __init__(self, values):
-        self.dpi = float(values["dpi"])
+        # Kept so a page with no area can still be rendered at a sane resolution.
+        self.head_dpi = float(values["dpi"])
         self.head_dots = int(values["head_dots"])
         self.max_dpi = float(values["max_dpi"])
 
-        scale = self.dpi / 25.4
+        scale = self.head_dpi / 25.4
         # A row must be a whole number of bytes.
         width = int(round(float(values["label_width_mm"]) * scale))
         self.label_width_dots = (width // 8) * 8
@@ -142,10 +143,14 @@ def page_size(path):
 
 def render_dpi(geom, width_pt, height_pt):
     """Pick a resolution so the page fits the reachable label area inside the margins."""
-    usable_short = geom.label_width_dots - 2 * geom.margin_dots
-    usable_long = geom.usable_dots - 2 * geom.margin_dots
     longest = max(width_pt, height_pt) / 72.0
     shortest = min(width_pt, height_pt) / 72.0
+    if shortest <= 0:
+        # A page with no area: nothing sensible to scale against. Render at the
+        # label's own resolution rather than dividing by zero.
+        return geom.head_dpi
+    usable_short = geom.label_width_dots - 2 * geom.margin_dots
+    usable_long = geom.usable_dots - 2 * geom.margin_dots
     return min(usable_short / shortest, usable_long / longest, geom.max_dpi)
 
 
@@ -207,10 +212,14 @@ def build_frame(geom, canvas):
     return bytes(frame)
 
 
-def emit(geom, path, out):
+def emit(geom, path, out, copies=1):
     width, height, bits = read_pbm(path)
     bits, width, height = fit(geom, bits, width, height)
-    out.write(build_frame(geom, to_canvas(geom, bits, width, height)))
+    frame = build_frame(geom, to_canvas(geom, bits, width, height))
+    # The PPD declares cupsManualCopies, so CUPS hands the count to us and will
+    # not repeat the output itself. Ignoring it silently loses copies.
+    for _ in range(copies):
+        out.write(frame)
 
 
 def main(argv=None, env=None):
@@ -220,22 +229,34 @@ def main(argv=None, env=None):
     except (ValueError, KeyError) as exc:
         sys.stderr.write("zing-escpos: bad configuration: %s\n" % exc)
         return 1
+    except OSError as exc:
+        # An unreadable config is a common mistake (mode 600 as root) and must say
+        # so, rather than dying with a traceback.
+        sys.stderr.write("zing-escpos: cannot read configuration: %s\n" % exc)
+        return 1
 
     if len(argv) > 6 and os.path.exists(argv[6]):
         source = argv[6]
     else:
         source = None
 
+    copies = 1
+    if len(argv) > 4:
+        try:
+            copies = max(1, int(argv[4]))
+        except ValueError:
+            sys.stderr.write("zing-escpos: bad copy count %r, using 1\n" % argv[4])
+
     tmpdir = tempfile.mkdtemp(prefix="zing-")
     try:
-        return run(geom, source, tmpdir)
+        return run(geom, source, tmpdir, copies)
     finally:
         # Each job would otherwise leave a directory of rendered pages behind,
         # including whatever was printed.
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def run(geom, source, tmpdir):
+def run(geom, source, tmpdir, copies=1):
     src = source or os.path.join(tmpdir, "job.pdf")
     if source is None:
         with open(src, "wb") as fh:
@@ -259,7 +280,7 @@ def run(geom, source, tmpdir):
 
     out = sys.stdout.buffer
     for page in pages:
-        emit(geom, page, out)
+        emit(geom, page, out, copies)
     out.flush()
     return 0
 

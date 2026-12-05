@@ -222,8 +222,8 @@ sudo tee /dev/usb/lp0 < some-escpos-raster.bin
 sudo cupsenable Zing
 ```
 
-The filter writes nothing to disk, and cleans up its temporary render directory on
-both success and failure.
+The filter renders each job into a temporary directory and removes it on both success
+and failure.
 
 > **USB warning.** On some hosts, plugging or unplugging a USB device can hang the
 > machine below the kernel's lockup detectors. If that is your box, disconnect the
@@ -238,6 +238,9 @@ both success and failure.
   to the label is fitted with white margins.
 - **No status reporting.** Paper-out, lid-open and a wedged parser all look the
   same from the host. Paper is the only signal.
+- **The source page decides the scale, not the PPD.** The filter reads the PDF's
+  page box and fits that to the label. Choosing a different `PageSize` in a print
+  dialog changes the client's own layout, but does not resize the output here.
 - **`pitch_mm` must match your stock.** There is no gap sensor to correct drift.
 - **Tested on one unit.** The protocol behaviour above is consistent across the
   Rongta `0fe6:811e` family, but the geometry values ship defaulted to the stock

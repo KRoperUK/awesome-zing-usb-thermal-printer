@@ -57,7 +57,7 @@ def ink_rows(geom, canvas):
 
 def test_defaults_match_the_known_good_stock(zing, geom):
     # 153 mm at 300 dpi. A job that is not exactly one pitch drifts every time.
-    assert geom.dpi == 300
+    assert geom.head_dpi == 300
     assert geom.pitch_dots == 1807
     assert geom.label_dots == 1772
     assert geom.label_width_dots == 1176
@@ -200,7 +200,7 @@ def test_job_removes_its_temp_directory(zing, tmp_path, monkeypatch):
 
     monkeypatch.setattr(zing.tempfile, "mkdtemp", record)
     monkeypatch.setattr(zing, "page_size", lambda p: zing.PAGE_FALLBACK_PT)
-    monkeypatch.setattr(zing, "emit", lambda geom, page, out: None)
+    monkeypatch.setattr(zing, "emit", lambda geom, page, out, copies: None)
     monkeypatch.setattr(zing.subprocess, "run", fake_pdftoppm)
 
     src = tmp_path / "job.pdf"
@@ -241,3 +241,83 @@ def test_bad_configuration_is_reported_not_ignored(zing, tmp_path):
     conf = tmp_path / "zing.conf"
     conf.write_text("label_width_mm = 900\n", encoding="utf-8")
     assert zing.main(["zing-escpos"], env={"ZING_ESCPOS_CONFIG": str(conf)}) == 1
+
+
+def test_unreadable_configuration_is_reported_not_a_traceback(zing, tmp_path, monkeypatch):
+    # A config only root can read is an easy mistake and used to kill the filter
+    # with a PermissionError traceback, which says nothing useful.
+    conf = tmp_path / "zing.conf"
+    conf.write_text("pitch_mm = 200\n", encoding="utf-8")
+
+    def refuse(*args, **kwargs):
+        raise PermissionError(13, "Permission denied", str(conf))
+
+    monkeypatch.setattr(zing, "load_config", refuse)
+    assert zing.main(["zing-escpos"], env={}) == 1
+
+
+# --- copies ---------------------------------------------------------------
+
+
+def run_job(zing, monkeypatch, tmp_path, copies, capture):
+    """Run main() with rendering stubbed out, recording the copy count it passes."""
+
+    def fake_pdftoppm(cmd, **kwargs):
+        Path(cmd[-1] + "-1.pbm").write_bytes(b"P4\n1 1\n\x00")
+        return type("Result", (), {"returncode": 0})()
+
+    monkeypatch.setattr(zing, "page_size", lambda p: zing.PAGE_FALLBACK_PT)
+    monkeypatch.setattr(zing.subprocess, "run", fake_pdftoppm)
+    monkeypatch.setattr(zing, "emit", capture)
+
+    src = tmp_path / "job.pdf"
+    src.write_bytes(b"pdf")
+    return zing.main(["zing-escpos", "1", "u", "t", copies, "", str(src)], env={})
+
+
+def test_copy_count_from_argv_is_used(zing, tmp_path, monkeypatch):
+    # The PPD declares cupsManualCopies, so CUPS does not repeat the output itself.
+    # Ignoring argv[4] therefore loses copies silently.
+    seen = []
+    rc = run_job(zing, monkeypatch, tmp_path, "3", lambda g, p, o, copies=1: seen.append(copies))
+    assert rc == 0
+    assert seen == [3], "a 3-copy job must ask emit for 3"
+
+
+def test_a_single_copy_is_the_default(zing, tmp_path, monkeypatch):
+    seen = []
+    rc = run_job(zing, monkeypatch, tmp_path, "1", lambda g, p, o, copies=1: seen.append(copies))
+    assert rc == 0
+    assert seen == [1]
+
+
+def test_nonsense_copy_count_falls_back_to_one(zing, tmp_path, monkeypatch):
+    seen = []
+    rc = run_job(zing, monkeypatch, tmp_path, "", lambda g, p, o, copies=1: seen.append(copies))
+    assert rc == 0
+    assert seen == [1]
+
+
+def test_emit_repeats_the_frame_for_each_copy(zing, geom, tmp_path):
+    import io
+
+    page = tmp_path / "p.pbm"
+    pbm(page, geom.label_width_dots, geom.label_dots)
+
+    out = io.BytesIO()
+    zing.emit(geom, str(page), out, copies=3)
+    one = io.BytesIO()
+    zing.emit(geom, str(page), one, copies=1)
+
+    label = one.getvalue()
+    assert label, "one copy should write a frame"
+    assert out.getvalue() == label * 3
+
+
+# --- page sizes -----------------------------------------------------------
+
+
+def test_page_with_no_area_does_not_divide_by_zero(zing, geom):
+    # A malformed PDF can report a zero-sized page; that used to raise.
+    assert zing.render_dpi(geom, 0.0, 0.0) == geom.head_dpi
+    assert zing.render_dpi(geom, 0.0, 800.0) == geom.head_dpi

@@ -19,7 +19,6 @@
 *cupsVersion: 2.2
 *cupsManualCopies: True
 *cupsFilter: "application/pdf 0 zing-escpos"
-*cupsFilter2: "application/pdf application/vnd.cups-pdf 0 zing-escpos"
 
 *OpenUI *PageSize: PickOne
 *OrderDependency: 10 AnySetup *PageSize
