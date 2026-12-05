@@ -163,17 +163,37 @@ def page_size(path):
     return PAGE_FALLBACK_PT
 
 
+def slot_dots(geom):
+    """The area one page may occupy: the whole label, or one half of it."""
+    return geom.label_width_dots, geom.quadrant_dots
+
+
+def needs_rotation(geom, width, height):
+    """True when a quarter turn lets the page fill its slot better.
+
+    A page is rotated only when its orientation disagrees with the slot it has to
+    fill. In a half layout the slot is wide and short, so a portrait page must be
+    turned sideways to use the label's full width: left upright it has to shrink to
+    the slot's height and wastes more than half the width.
+    """
+    slot_w, slot_h = slot_dots(geom)
+    return (width > height) != (slot_w > slot_h)
+
+
 def render_dpi(geom, width_pt, height_pt):
-    """Pick a resolution so the page fits the reachable label area inside the margins."""
-    longest = max(width_pt, height_pt) / 72.0
-    shortest = min(width_pt, height_pt) / 72.0
-    if shortest <= 0:
+    """Pick a resolution so the page fits its slot, allowing for the rotation."""
+    if width_pt <= 0 or height_pt <= 0:
         # A page with no area: nothing sensible to scale against. Render at the
         # label's own resolution rather than dividing by zero.
         return geom.head_dpi
-    usable_short = geom.label_width_dots - 2 * geom.margin_dots
-    usable_long = geom.quadrant_dots - 2 * geom.margin_dots
-    return min(usable_short / shortest, usable_long / longest, geom.max_dpi)
+    slot_w, slot_h = slot_dots(geom)
+    usable_w = slot_w - 2 * geom.margin_dots
+    usable_h = slot_h - 2 * geom.margin_dots
+    width_in = width_pt / 72.0
+    height_in = height_pt / 72.0
+    if needs_rotation(geom, width_pt, height_pt):
+        width_in, height_in = height_in, width_in
+    return min(usable_w / width_in, usable_h / height_in, geom.max_dpi)
 
 
 def rotate_quarter(bits, width, height):
@@ -191,9 +211,8 @@ def rotate_quarter(bits, width, height):
 
 
 def fit(geom, bits, width, height):
-    """Turn a page the right way up so it fills the label rather than lying sideways."""
-    label_portrait = geom.label_width_dots <= geom.usable_dots
-    if (width > height) != (not label_portrait):
+    """Turn a page the right way up so it fills its slot rather than lying sideways."""
+    if needs_rotation(geom, width, height):
         return rotate_quarter(bits, width, height)
     return bits, width, height
 
@@ -281,11 +300,26 @@ def parse_options(argv):
 
 
 def resolve_layout(values, options):
-    """Pick the layout: job option, then config file, then the default."""
+    """Pick the layout: zingLayout, then number-up, then the config file.
+
+    `number-up` is the standard CUPS option ("pages per sheet") and every client has
+    a control for it, including macOS's Layout dialog. On a label printer one sheet
+    is one label, so number-up=2 is exactly the half layout. Honouring it means the
+    mode works from a print dialog, where a printer-specific option often is not
+    exposed at all.
+    """
     requested = options.get("zinglayout")
-    if requested is None:
-        return str(values["layout"]).strip().lower()
-    return requested.strip().lower()
+    if requested is not None:
+        return requested.strip().lower()
+
+    per_sheet = options.get("number-up")
+    if per_sheet is not None:
+        try:
+            return "half" if int(per_sheet) >= 2 else "full"
+        except ValueError:
+            pass
+
+    return str(values["layout"]).strip().lower()
 
 
 def main(argv=None, env=None):

@@ -138,6 +138,26 @@ def test_portrait_page_is_left_alone(zing, geom):
     assert (width, height) == (80, 160)
 
 
+def test_half_layout_turns_a_portrait_page_sideways(zing):
+    # A half slot is wide and short, so a portrait page left upright has to shrink to
+    # the slot's height and wastes over half the label's width. Turning it fills the slot.
+    bits = bytes(80 // 8 * 160)
+    _, width, height = zing.fit(half_geom(zing), bits, 80, 160)
+    assert (width, height) == (160, 80)
+
+
+def test_half_layout_uses_the_label_width(zing):
+    # The bug this pins: the page was fitted against the whole label instead of the
+    # half slot it has to fill, so a 100x150 mm page printed 40 mm wide on a 100 mm
+    # label and looked lost in the middle.
+    half = half_geom(zing)
+    dpi = zing.render_dpi(half, 283.0, 425.0)
+    width = round(425.0 / 72.0 * dpi)  # rotated, so the page height becomes its width
+    usable = half.label_width_dots - 2 * half.margin_dots
+    assert width <= usable
+    assert width >= usable * 0.9
+
+
 def test_oversized_page_is_scaled_not_cropped(zing, geom):
     # A4, as a Mac sends when printing a shipping label from Preview.
     dpi = zing.render_dpi(geom, 595.0, 842.0)
