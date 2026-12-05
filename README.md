@@ -178,13 +178,26 @@ one label instead: page 1 in the top half, page 2 in the bottom.
 
 ```bash
 lp -d Zing -o zingLayout=half two-page.pdf     # one label, two halves
+lp -d Zing -o number-up=2 two-page.pdf         # the same thing, standard option
 lp -d Zing two-page.pdf                        # two labels, one page each
 ```
+
+`number-up` is deliberately honoured: it is the ordinary "pages per sheet" option
+that every client exposes, including macOS's Layout dialog, where a
+printer-specific option such as `zingLayout` often is not offered at all. If both
+are given, `zingLayout` wins.
 
 It has to work this way. The printer has no gap sensor, so it advances exactly
 what it is sent — two halves can only share a label if they arrive in the same
 job. Half mode halves the height each page may use, so both pages are scaled
 down to fit: a 100 × 150 mm page renders at about 135 dpi instead of 278.
+
+Each page is turned a quarter turn to fill its half. A half slot is wide and
+short (about 100 × 57 mm), so a portrait page left upright has to shrink to the
+slot's height and uses less than half the label's width. Turned sideways it fills
+the slot, which is the difference between a legible label and a stamp in the
+middle of one. A page is only ever rotated when its orientation disagrees with
+the slot it has to fill.
 
 The halves are stacked, not side by side, because the tear bar and the 104 mm
 backing make a side-by-side layout impossible to register reliably.
