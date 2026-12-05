@@ -1,0 +1,243 @@
+"""Tests for the zing-escpos CUPS filter.
+
+Every one of these pins a failure that is silent on real hardware — the printer has
+no way to report what it made of a job, so a wrong filter just produces blank labels
+or an image walking off the top of the stock.
+"""
+
+import importlib.machinery
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+FILTER = Path(__file__).resolve().parents[1] / "zing-escpos"
+
+
+@pytest.fixture(scope="module")
+def zing():
+    loader = importlib.machinery.SourceFileLoader("zing_escpos", str(FILTER))
+    spec = importlib.util.spec_from_loader("zing_escpos", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def geom(zing):
+    return zing.Geometry(zing.DEFAULTS)
+
+
+def pbm(path, width, height, fill=None):
+    """Write a P4 bitmap; `fill` is (x0, y0, x1, y1) to ink a solid rectangle."""
+    bpr = (width + 7) // 8
+    rows = [bytearray(bpr) for _ in range(height)]
+    if fill:
+        x0, y0, x1, y1 = fill
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                rows[y][x >> 3] |= 0x80 >> (x & 7)
+    path.write_bytes(b"P4\n%d %d\n" % (width, height) + b"".join(bytes(r) for r in rows))
+
+
+def canvas_for(zing, geom, path, width, height, fill=None):
+    pbm(path, width, height, fill)
+    w, h, bits = zing.read_pbm(str(path))
+    bits, w, h = zing.fit(geom, bits, w, h)
+    return zing.to_canvas(geom, bits, w, h)
+
+
+def ink_rows(geom, canvas):
+    bpr = geom.bytes_per_row
+    return [y for y in range(geom.pitch_dots) if canvas[y * bpr : (y + 1) * bpr].strip(b"\x00")]
+
+
+# --- geometry -------------------------------------------------------------
+
+
+def test_defaults_match_the_known_good_stock(zing, geom):
+    # 153 mm at 300 dpi. A job that is not exactly one pitch drifts every time.
+    assert geom.dpi == 300
+    assert geom.pitch_dots == 1807
+    assert geom.label_dots == 1772
+    assert geom.label_width_dots == 1176
+    assert geom.offset_dots == 118
+    assert geom.usable_dots == 1689
+
+
+def test_geometry_is_derived_from_the_config(zing):
+    custom = dict(zing.DEFAULTS, label_height_mm=100.0, pitch_mm=102.0, label_width_mm=50.0)
+    geom = zing.Geometry(custom)
+    assert geom.label_dots == 1181  # 100 mm at 300 dpi
+    assert geom.pitch_dots == 1205  # 102 mm
+    assert geom.label_width_dots == 584  # 50 mm rounded down to a byte boundary
+
+
+def test_config_file_overrides_defaults(zing, tmp_path):
+    conf = tmp_path / "zing.conf"
+    conf.write_text("pitch_mm = 160\nmargin_mm = 0\n# a comment\n", encoding="utf-8")
+    values = zing.load_config(str(conf), env={})
+    assert values["pitch_mm"] == 160
+    assert values["margin_mm"] == 0
+    assert values["dpi"] == zing.DEFAULTS["dpi"]
+
+
+def test_missing_config_file_falls_back_to_defaults(zing, tmp_path):
+    values = zing.load_config(str(tmp_path / "absent.conf"), env={})
+    assert values == zing.DEFAULTS
+
+
+def test_rejects_geometry_that_cannot_print(zing):
+    with pytest.raises(ValueError):
+        zing.Geometry(dict(zing.DEFAULTS, label_width_mm=500.0))
+    with pytest.raises(ValueError):
+        zing.Geometry(dict(zing.DEFAULTS, pitch_mm=100.0, label_height_mm=150.0))
+
+
+# --- raster framing -------------------------------------------------------
+
+
+def test_canvas_advances_exactly_one_pitch(zing, geom, tmp_path):
+    canvas = canvas_for(zing, geom, tmp_path / "p.pbm", geom.label_width_dots, geom.label_dots)
+    out = zing.build_frame(geom, canvas)
+
+    assert len(canvas) == geom.bytes_per_row * geom.pitch_dots
+    assert out[8] | out[9] << 8 == geom.pitch_dots
+
+
+def test_header_declares_bytes_per_row_not_dots(zing, geom, tmp_path):
+    canvas = canvas_for(zing, geom, tmp_path / "p.pbm", geom.label_width_dots, geom.label_dots)
+    out = zing.build_frame(geom, canvas)
+
+    assert out[:2] == b"\x1b@"
+    assert out[2:6] == b"\x1d\x76\x30\x00"
+    # Getting this wrong wedges the printer: it waits for a row that never arrives.
+    assert out[6] | out[7] << 8 == geom.bytes_per_row
+
+
+def test_no_gap_advance_is_emitted(zing, geom, tmp_path):
+    # GS FF and FF were both verified to do nothing on this printer; relying on them
+    # is what made the accumulated drift hard to see.
+    canvas = canvas_for(zing, geom, tmp_path / "p.pbm", geom.label_width_dots, geom.label_dots)
+    out = zing.build_frame(geom, canvas)
+    assert not out.endswith(b"\x1d\x0c")
+
+
+# --- page fitting ---------------------------------------------------------
+
+
+def test_landscape_page_is_rotated_upright(zing, geom):
+    bits = bytes(160 // 8 * 80)
+    _, width, height = zing.fit(geom, bits, 160, 80)
+    assert (width, height) == (80, 160), "landscape content should be turned upright"
+
+
+def test_portrait_page_is_left_alone(zing, geom):
+    bits = bytes(80 // 8 * 160)
+    _, width, height = zing.fit(geom, bits, 80, 160)
+    assert (width, height) == (80, 160)
+
+
+def test_oversized_page_is_scaled_not_cropped(zing, geom):
+    # A4, as a Mac sends when printing a shipping label from Preview.
+    dpi = zing.render_dpi(geom, 595.0, 842.0)
+    width = round(595.0 / 72.0 * dpi)
+    height = round(842.0 / 72.0 * dpi)
+
+    assert width <= geom.label_width_dots - 2 * geom.margin_dots
+    assert height <= geom.usable_dots - 2 * geom.margin_dots
+
+
+def test_content_starts_at_the_head_offset(zing, geom, tmp_path):
+    # On load the printer puts the label edge at the tear bar, past the head, so a job
+    # starts before the label. Content must be shifted down or it prints on the backing.
+    canvas = canvas_for(zing, geom, tmp_path / "p.pbm", 600, 900, fill=(0, 0, 600, 900))
+    assert ink_rows(geom, canvas)[0] >= geom.offset_dots
+
+
+def test_centring_leaves_symmetric_margins(zing, geom, tmp_path):
+    canvas = canvas_for(zing, geom, tmp_path / "p.pbm", 600, 900, fill=(0, 0, 600, 900))
+    rows = ink_rows(geom, canvas)
+
+    assert rows, "content should be present"
+    top, bottom = rows[0], rows[-1]
+    assert abs(top - geom.offset_dots - (geom.pitch_dots - 1 - bottom)) <= 1
+
+
+def test_content_never_prints_beyond_the_pitch(zing, geom, tmp_path):
+    canvas = canvas_for(zing, geom, tmp_path / "p.pbm", 600, 900, fill=(0, 0, 600, 900))
+    assert ink_rows(geom, canvas)[-1] < geom.pitch_dots
+
+
+def test_too_wide_content_is_centred_and_cropped(zing, geom, tmp_path):
+    width, height = 1600, 1700
+    canvas = canvas_for(zing, geom, tmp_path / "p.pbm", width, height, fill=(0, 0, width, 10))
+
+    bpr = geom.bytes_per_row
+    rows = ink_rows(geom, canvas)
+    assert rows, "the centred band should be visible"
+    first = canvas[rows[0] * bpr : (rows[0] + 1) * bpr]
+    assert first[0] != 0, "the left edge should be inked after centring a too-wide page"
+    assert first[-1] != 0, "the right edge should be inked after centring a too-wide page"
+
+
+# --- job hygiene ----------------------------------------------------------
+
+
+def test_job_removes_its_temp_directory(zing, tmp_path, monkeypatch):
+    created = []
+    real_mkdtemp = zing.tempfile.mkdtemp
+
+    def record(*args, **kwargs):
+        path = real_mkdtemp(*args, **kwargs)
+        created.append(path)
+        return path
+
+    def fake_pdftoppm(cmd, **kwargs):
+        # pdftoppm writes its pages next to the prefix it is given.
+        Path(cmd[-1] + "-1.pbm").write_bytes(b"P4\n1 1\n\x00")
+        return type("Result", (), {"returncode": 0})()
+
+    monkeypatch.setattr(zing.tempfile, "mkdtemp", record)
+    monkeypatch.setattr(zing, "page_size", lambda p: zing.PAGE_FALLBACK_PT)
+    monkeypatch.setattr(zing, "emit", lambda geom, page, out: None)
+    monkeypatch.setattr(zing.subprocess, "run", fake_pdftoppm)
+
+    src = tmp_path / "job.pdf"
+    src.write_bytes(b"pdf")
+    assert zing.main(["zing-escpos", "1", "u", "t", "1", "", str(src)], env={}) == 0
+
+    assert created, "the filter should have created a working directory"
+    for path in created:
+        assert not Path(path).exists(), "a job must not leave rendered pages behind"
+
+
+def test_failed_job_also_removes_its_temp_directory(zing, tmp_path, monkeypatch):
+    created = []
+    real_mkdtemp = zing.tempfile.mkdtemp
+
+    def record(*args, **kwargs):
+        path = real_mkdtemp(*args, **kwargs)
+        created.append(path)
+        return path
+
+    monkeypatch.setattr(zing.tempfile, "mkdtemp", record)
+    monkeypatch.setattr(zing, "page_size", lambda p: zing.PAGE_FALLBACK_PT)
+    monkeypatch.setattr(
+        zing.subprocess,
+        "run",
+        lambda *a, **k: type("Result", (), {"returncode": 1, "stderr": b""})(),
+    )
+
+    src = tmp_path / "job.pdf"
+    src.write_bytes(b"pdf")
+    assert zing.main(["zing-escpos", "1", "u", "t", "1", "", str(src)], env={}) == 1
+
+    for path in created:
+        assert not Path(path).exists(), "a failed job must not leave its temp directory behind"
+
+
+def test_bad_configuration_is_reported_not_ignored(zing, tmp_path):
+    conf = tmp_path / "zing.conf"
+    conf.write_text("label_width_mm = 900\n", encoding="utf-8")
+    assert zing.main(["zing-escpos"], env={"ZING_ESCPOS_CONFIG": str(conf)}) == 1

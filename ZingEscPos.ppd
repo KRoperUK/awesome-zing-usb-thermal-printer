@@ -1,0 +1,62 @@
+*PPD-Adobe: "4.3"
+*FormatVersion: "4.3"
+*FileVersion: "1.0"
+*LanguageVersion: English
+*LanguageEncoding: ISOLatin1
+*PCFileName: "ZingEscPos.ppd"
+*Manufacturer: "Rongta"
+*ModelName: "ESC/POS raster label printer (zing-escpos)"
+*ShortNickName: "Zing ESC/POS"
+*NickName: "ESC/POS 300 dpi label printer (zing-escpos filter)"
+*PSVersion: "(3010.000) 0"
+*LanguageLevel: "3"
+*ColorDevice: False
+*DefaultColorSpace: Gray
+*FileSystem: False
+*Throughput: "1"
+*LandscapeOrientation: Plus90
+*TTRasterizer: Type42
+*cupsVersion: 2.2
+*cupsManualCopies: True
+*cupsFilter: "application/pdf 0 zing-escpos"
+*cupsFilter2: "application/pdf application/vnd.cups-pdf 0 zing-escpos"
+
+*OpenUI *PageSize: PickOne
+*OrderDependency: 10 AnySetup *PageSize
+*DefaultPageSize: w100h150
+*PageSize w100h150/100 x 150 mm: "<</PageSize[283 425]/ImagingBBox null>>setpagedevice"
+*PageSize w4x6/4 x 6 in: "<</PageSize[288 432]/ImagingBBox null>>setpagedevice"
+*PageSize w4x4/4 x 4 in: "<</PageSize[288 288]/ImagingBBox null>>setpagedevice"
+*PageSize w4x2/4 x 2 in: "<</PageSize[288 144]/ImagingBBox null>>setpagedevice"
+*CloseUI: *PageSize
+
+*OpenUI *PageRegion: PickOne
+*OrderDependency: 10 AnySetup *PageRegion
+*DefaultPageRegion: w100h150
+*PageRegion w100h150/100 x 150 mm: "<</PageSize[283 425]/ImagingBBox null>>setpagedevice"
+*PageRegion w4x6/4 x 6 in: "<</PageSize[288 432]/ImagingBBox null>>setpagedevice"
+*PageRegion w4x4/4 x 4 in: "<</PageSize[288 288]/ImagingBBox null>>setpagedevice"
+*PageRegion w4x2/4 x 2 in: "<</PageSize[288 144]/ImagingBBox null>>setpagedevice"
+*CloseUI: *PageRegion
+
+*DefaultImageableArea: w100h150
+*DefaultPaperDimension: w100h150
+*ImageableArea w100h150: "0 0 283 425"
+*ImageableArea w4x6: "0 0 288 432"
+*ImageableArea w4x4: "0 0 288 288"
+*ImageableArea w4x2: "0 0 288 144"
+*PaperDimension w100h150: "283 425"
+*PaperDimension w4x6: "288 432"
+*PaperDimension w4x4: "288 288"
+*PaperDimension w4x2: "288 144"
+
+*OpenUI *Resolution: PickOne
+*OrderDependency: 30 AnySetup *Resolution
+*DefaultResolution: 300dpi
+*Resolution 300dpi/300 dpi: "<</HWResolution[300 300]>>setpagedevice"
+*CloseUI: *Resolution
+
+*DefaultFont: Courier
+*Font Courier: Standard "(002.004S)" Standard ROM
+
+*% End of PPD

@@ -1,0 +1,32 @@
+# Geometry for zing-escpos. Copy to /etc/zing-escpos.conf and edit, or point
+# ZING_ESCPOS_CONF at it. Everything is in millimetres; the head is in dots.
+#
+# Leave a key out and the built-in default is used.
+
+# Print resolution. 300 dpi on every unit seen so far.
+dpi = 300
+
+# Print head width in dots. 1200 dots is 101.6 mm at 300 dpi. Must be a multiple of 8.
+head_dots = 1200
+
+# Printable label size. Measure the label itself, not the backing.
+label_width_mm = 100
+label_height_mm = 150
+
+# Label pitch: from the top edge of one label to the top edge of the next, i.e. the
+# label height plus the gap to the perforation. This is the single most important
+# number here. The printer has no gap sensor, so a job that is not exactly one pitch
+# long makes the image creep up the label until the top prints on the next one.
+pitch_mm = 153
+
+# Distance from the print head to the tear bar. On load, the printer aligns the label
+# edge to the tear bar rather than the head, so a job starts before the label and
+# content must be shifted down by this much. Measure it: print a bar on the first row
+# of a job and see how far above the label's top edge it lands.
+head_offset_mm = 10
+
+# Blank border kept inside the label, so small loading errors do not clip content.
+margin_mm = 2
+
+# Never render above this, however small the page is.
+max_dpi = 600

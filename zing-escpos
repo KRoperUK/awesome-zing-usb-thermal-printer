@@ -1,0 +1,268 @@
+#!/usr/bin/python3
+"""CUPS filter: PDF -> ESC/POS raster (GS v 0) for Rongta-style 300 dpi label printers.
+
+Written for the "Zing Printer" USB thermal label printer (USB 0fe6:811e), a Rongta
+rebadge. The vendor's own macOS driver emits ZPL, which this unit silently discards.
+
+Hard-won facts this filter encodes:
+
+* The printer accepts ESC/POS raster only. ZPL and TSPL produce no feed, no error,
+  no reaction at all, and so do ESC/POS text and self-test commands.
+* It draws raster rotated 180 degrees, so both axes are inverted here. The vendor
+  driver encodes the same thing as ^POI in its ZPL output.
+* GS v 0 takes BYTES per row, not dots. Passing dots makes the printer wait for the
+  rest of a row that never arrives; it then swallows everything sent to it, silently
+  and at full USB speed, until it is power-cycled. 1200 dots is 150 bytes.
+* There is no gap sensor. GS FF and FF both do nothing (verified with no print data:
+  the media does not move), so the printer advances exactly the rows it is sent. A
+  job must therefore be exactly one label PITCH long, or the image walks up the label
+  a little each time until the top of it prints on the next label.
+* On load the printer aligns the label edge to the tear bar, not to the print head.
+  The tear bar sits some millimetres downstream, so a job begins printing before the
+  label starts. Content is offset down to compensate; without that the top of every
+  image prints on the backing and the label looks blank at the top.
+
+Geometry is configuration, not code: see zing-escpos.conf.example. The defaults
+match the stock this was developed against (100 x 150 mm label in a 153 mm pitch).
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+CONFIG_PATH = "/etc/zing-escpos.conf"
+
+# Defaults describe the stock this was developed against. All lengths are millimetres.
+DEFAULTS = {
+    "dpi": 300.0,
+    "head_dots": 1200.0,  # print head width in dots (101.6 mm at 300 dpi)
+    "label_width_mm": 100.0,
+    "label_height_mm": 150.0,
+    "pitch_mm": 153.0,  # label plus backing, up to the perforation
+    "head_offset_mm": 10.0,  # tear bar to print head, measured on the hardware
+    "margin_mm": 2.0,
+    "max_dpi": 600.0,
+}
+
+PAGE_FALLBACK_PT = (283.0, 425.0)
+
+REVERSE_BITS = bytes(int(format(i, "08b")[::-1], 2) for i in range(256))
+
+
+class Geometry:
+    """Everything the filter needs, converted from millimetres to dots."""
+
+    def __init__(self, values):
+        self.dpi = float(values["dpi"])
+        self.head_dots = int(values["head_dots"])
+        self.max_dpi = float(values["max_dpi"])
+
+        scale = self.dpi / 25.4
+        # A row must be a whole number of bytes.
+        width = int(round(float(values["label_width_mm"]) * scale))
+        self.label_width_dots = (width // 8) * 8
+        self.label_dots = int(round(float(values["label_height_mm"]) * scale))
+        self.pitch_dots = int(round(float(values["pitch_mm"]) * scale))
+        self.offset_dots = int(round(float(values["head_offset_mm"]) * scale))
+        self.margin_dots = int(round(float(values["margin_mm"]) * scale))
+        self.usable_dots = self.pitch_dots - self.offset_dots
+
+        if self.head_dots % 8:
+            raise ValueError("head_dots must be a multiple of 8")
+        if self.label_width_dots <= 0 or self.label_width_dots > self.head_dots:
+            raise ValueError("label_width_mm must be positive and no wider than the print head")
+        if self.pitch_dots < self.label_dots:
+            raise ValueError("pitch_mm must be at least label_height_mm")
+        if not 0 <= self.offset_dots < self.pitch_dots:
+            raise ValueError("head_offset_mm must be smaller than pitch_mm")
+        if self.usable_dots <= 2 * self.margin_dots:
+            raise ValueError("label_height_mm with head_offset_mm leaves no printable area")
+
+    @property
+    def bytes_per_row(self):
+        return self.head_dots // 8
+
+
+def load_config(path=None, env=None):
+    """Read key=value settings, falling back to the defaults for anything unset."""
+    env = os.environ if env is None else env
+    path = path or env.get("ZING_ESCPOS_CONFIG") or CONFIG_PATH
+    values = dict(DEFAULTS)
+    if not path or not os.path.exists(path):
+        return values
+
+    with open(path, encoding="utf-8") as fh:
+        for lineno, raw in enumerate(fh, 1):
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            if "=" not in line:
+                sys.stderr.write("zing-escpos: %s:%d: expected key=value\n" % (path, lineno))
+                continue
+            key, value = (part.strip() for part in line.split("=", 1))
+            if key not in DEFAULTS:
+                sys.stderr.write("zing-escpos: %s:%d: unknown key %r\n" % (path, lineno, key))
+                continue
+            try:
+                values[key] = float(value)
+            except ValueError:
+                sys.stderr.write("zing-escpos: %s:%d: %r is not a number\n" % (path, lineno, value))
+    return values
+
+
+def read_pbm(path):
+    with open(path, "rb") as fh:
+        magic = fh.readline().strip()
+        if magic != b"P4":
+            raise ValueError(f"{path}: not a P4 bitmap ({magic!r})")
+        line = fh.readline()
+        while line.startswith(b"#"):
+            line = fh.readline()
+        width, height = (int(x) for x in line.split())
+        return width, height, fh.read()
+
+
+def page_size(path):
+    """Read the PDF page box in points, falling back to the label size."""
+    try:
+        out = subprocess.run(["pdfinfo", path], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return PAGE_FALLBACK_PT
+    for line in out.stdout.splitlines():
+        if line.startswith("Page size:"):
+            parts = line.split(":", 1)[1].split()
+            try:
+                return float(parts[0]), float(parts[2])
+            except (IndexError, ValueError):
+                break
+    return PAGE_FALLBACK_PT
+
+
+def render_dpi(geom, width_pt, height_pt):
+    """Pick a resolution so the page fits the reachable label area inside the margins."""
+    usable_short = geom.label_width_dots - 2 * geom.margin_dots
+    usable_long = geom.usable_dots - 2 * geom.margin_dots
+    longest = max(width_pt, height_pt) / 72.0
+    shortest = min(width_pt, height_pt) / 72.0
+    return min(usable_short / shortest, usable_long / longest, geom.max_dpi)
+
+
+def rotate_quarter(bits, width, height):
+    """Rotate a 1-bit bitmap a quarter turn so a landscape page fills a portrait label."""
+    bpr = (width + 7) // 8
+    new_bpr = (height + 7) // 8
+    out = bytearray(new_bpr * width)
+    for y in range(height):
+        row = bits[y * bpr : y * bpr + bpr]
+        for x in range(width):
+            if row[x >> 3] & (0x80 >> (x & 7)):
+                nx, ny = height - 1 - y, x
+                out[ny * new_bpr + (nx >> 3)] |= 0x80 >> (nx & 7)
+    return bytes(out), height, width
+
+
+def fit(geom, bits, width, height):
+    """Turn a page the right way up so it fills the label rather than lying sideways."""
+    label_portrait = geom.label_width_dots <= geom.usable_dots
+    if (width > height) != (not label_portrait):
+        return rotate_quarter(bits, width, height)
+    return bits, width, height
+
+
+def to_canvas(geom, bits, width, height):
+    """Centre the bitmap on the reachable label area; the rest of the pitch stays blank."""
+    src_bpr = (width + 7) // 8
+    out_bpr = geom.bytes_per_row
+    canvas = bytearray(out_bpr * geom.pitch_dots)
+    off_x = (geom.head_dots - width) // 2
+    off_y = geom.offset_dots + (geom.usable_dots - height) // 2
+    for sy in range(height):
+        dy = sy + off_y
+        if not geom.offset_dots <= dy < geom.pitch_dots:
+            continue
+        row = bits[sy * src_bpr : sy * src_bpr + src_bpr]
+        for sx in range(width):
+            if row[sx >> 3] & (0x80 >> (sx & 7)):
+                dx = sx + off_x
+                if 0 <= dx < geom.head_dots:
+                    canvas[dy * out_bpr + (dx >> 3)] |= 0x80 >> (dx & 7)
+    return canvas
+
+
+def build_frame(geom, canvas):
+    """Wrap a pitch-sized canvas in the ESC/POS raster command."""
+    out_bpr = geom.bytes_per_row
+    frame = bytearray(b"\x1b@")
+    # GS v 0 takes bytes per row, not dots. Dots here wedges the printer.
+    frame += b"\x1d\x76\x30\x00"
+    frame += bytes([out_bpr % 256, out_bpr // 256, geom.pitch_dots % 256, geom.pitch_dots // 256])
+    # The printer lays raster down rotated 180 degrees, so invert both axes here.
+    for y in range(geom.pitch_dots - 1, -1, -1):
+        row = canvas[y * out_bpr : (y + 1) * out_bpr]
+        frame += bytes(REVERSE_BITS[b] for b in reversed(row))
+    # No gap advance: the printer cannot seek the gap, so the pitch above is the whole
+    # mechanism for staying aligned from one job to the next.
+    return bytes(frame)
+
+
+def emit(geom, path, out):
+    width, height, bits = read_pbm(path)
+    bits, width, height = fit(geom, bits, width, height)
+    out.write(build_frame(geom, to_canvas(geom, bits, width, height)))
+
+
+def main(argv=None, env=None):
+    argv = sys.argv if argv is None else argv
+    try:
+        geom = Geometry(load_config(env=env))
+    except (ValueError, KeyError) as exc:
+        sys.stderr.write("zing-escpos: bad configuration: %s\n" % exc)
+        return 1
+
+    if len(argv) > 6 and os.path.exists(argv[6]):
+        source = argv[6]
+    else:
+        source = None
+
+    tmpdir = tempfile.mkdtemp(prefix="zing-")
+    try:
+        return run(geom, source, tmpdir)
+    finally:
+        # Each job would otherwise leave a directory of rendered pages behind,
+        # including whatever was printed.
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def run(geom, source, tmpdir):
+    src = source or os.path.join(tmpdir, "job.pdf")
+    if source is None:
+        with open(src, "wb") as fh:
+            fh.write(sys.stdin.buffer.read())
+
+    dpi = render_dpi(geom, *page_size(src))
+
+    prefix = os.path.join(tmpdir, "page")
+    result = subprocess.run(
+        ["pdftoppm", "-mono", "-r", "%.2f" % dpi, src, prefix],
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        sys.stderr.write("zing-escpos: pdftoppm failed: %s\n" % result.stderr.decode(errors="replace"))
+        return 1
+
+    pages = sorted(os.path.join(tmpdir, n) for n in os.listdir(tmpdir) if n.startswith("page"))
+    if not pages:
+        sys.stderr.write("zing-escpos: no pages rendered\n")
+        return 1
+
+    out = sys.stdout.buffer
+    for page in pages:
+        emit(geom, page, out)
+    out.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
