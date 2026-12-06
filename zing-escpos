@@ -43,6 +43,7 @@ DEFAULTS = {
     "pitch_mm": 153.0,  # label plus backing, up to the perforation
     "head_offset_mm": 10.0,  # tear bar to print head, measured on the hardware
     "margin_mm": 2.0,
+    "tail_feed_mm": 0.0,  # blank paper fed after the content, so a strip clears the tear bar
     "max_dpi": 600.0,
     # One page per label, or two pages sharing one label as halves.
     "layout": "full",
@@ -81,7 +82,8 @@ class Geometry:
         self.pitch_dots = int(round(float(values["pitch_mm"]) * scale))
         self.offset_dots = int(round(float(values["head_offset_mm"]) * scale))
         self.margin_dots = int(round(float(values["margin_mm"]) * scale))
-        self.usable_dots = self.pitch_dots - self.offset_dots
+        self.tail_dots = int(round(float(values["tail_feed_mm"]) * scale))
+        self.usable_dots = self.pitch_dots - self.offset_dots - self.tail_dots
         # The height one page may occupy, and the area its content is centred in.
         # Round up so the slots between them still cover every usable row; a half
         # layout must not silently drop the last row of the label.
@@ -96,7 +98,7 @@ class Geometry:
         if not 0 <= self.offset_dots < self.pitch_dots:
             raise ValueError("head_offset_mm must be smaller than pitch_mm")
         if self.usable_dots <= 2 * self.margin_dots:
-            raise ValueError("label_height_mm with head_offset_mm leaves no printable area")
+            raise ValueError("head_offset_mm and tail_feed_mm leave no printable area")
         if self.quadrant_dots <= 2 * self.margin_dots:
             raise ValueError("a page of the chosen layout leaves no printable area")
 

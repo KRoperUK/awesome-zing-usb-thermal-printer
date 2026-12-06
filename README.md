@@ -163,6 +163,7 @@ Everything is in millimetres; the only number that usually needs changing is
 | `pitch_mm` | Label plus gap to the perforation. **The important one.** |
 | `head_offset_mm` | Tear bar to print head. |
 | `margin_mm` | Blank border kept inside the label. |
+| `tail_feed_mm` | Blank paper fed after the content (default 0). On a continuous roll, set it to the head-to-tear-bar distance. |
 | `max_dpi` | Render ceiling, however small the page. |
 | `layout` | `full` (one page per label) or `half` (two pages per label). |
 
@@ -176,8 +177,8 @@ mechanical fault rather than a config error.
 For a 50 mm wide roll of plain thermal paper (no labels, no gaps, tear it off), copy
 `zing-escpos.conf.50mm.example` to `/etc/zing-escpos.conf` instead. The paper must be loaded
 centred, which is what the filter assumes. A job is one `label_height_mm` strip (30 mm by
-default) plus the `head_offset_mm` lead-in; change `label_height_mm` and keep
-`pitch_mm = label_height_mm + head_offset_mm`. The PPD adds `50 x 30 mm` and `50 x 50 mm` page
+default) plus `tail_feed_mm` of blank paper fed after it, so the strip stops past the tear bar and
+can be torn off; change `label_height_mm` and keep `pitch_mm = label_height_mm + tail_feed_mm`. The PPD adds `50 x 30 mm` and `50 x 50 mm` page
 sizes; as with any size, the PDF's own page box decides the scale.
 
 ## Two pages on one label
