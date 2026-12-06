@@ -163,6 +163,7 @@ Everything is in millimetres; the only number that usually needs changing is
 | `pitch_mm` | Label plus gap to the perforation. **The important one.** |
 | `head_offset_mm` | Tear bar to print head. |
 | `margin_mm` | Blank border kept inside the label. |
+| `continuous` | `1` for a continuous roll: crop each page to its ink, fill the width, feed only its length. |
 | `tail_feed_mm` | Blank paper fed after the content (default 0). On a continuous roll, set it to the head-to-tear-bar distance. |
 | `max_dpi` | Render ceiling, however small the page. |
 | `layout` | `full` (one page per label) or `half` (two pages per label). |
@@ -176,10 +177,14 @@ mechanical fault rather than a config error.
 
 For a 50 mm wide roll of plain thermal paper (no labels, no gaps, tear it off), copy
 `zing-escpos.conf.50mm.example` to `/etc/zing-escpos.conf` instead. The paper must be loaded
-centred, which is what the filter assumes. A job is one `label_height_mm` strip (30 mm by
-default) plus `tail_feed_mm` of blank paper fed after it, so the strip stops past the tear bar and
-can be torn off; change `label_height_mm` and keep `pitch_mm = label_height_mm + tail_feed_mm`. The PPD adds `50 x 30 mm` and `50 x 50 mm` page
-sizes; as with any size, the PDF's own page box decides the scale.
+centred, which is what the filter assumes.
+
+That config sets `continuous = 1`. Each page is cropped to its ink, scaled so it fills the full
+printable width, and the job is exactly as long as the result, so a 100 x 150 mm shipping label
+prints about 50 x 85 mm, the right way along the roll. Then `tail_feed_mm` of blank paper is fed
+so the strip stops past the tear bar and can be torn off. The page size chosen in a print dialog
+does not matter much, because the crop rescales whatever arrives; 100 x 150 mm keeps clients from
+shrinking the page first.
 
 ## Two pages on one label
 
