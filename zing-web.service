@@ -1,0 +1,19 @@
+[Unit]
+Description=zing-web: LAN page for the Zing printer (stock presets, test page, paper used)
+After=network-online.target cups.service
+Wants=network-online.target
+
+[Service]
+# Root: it writes /etc/zing-escpos.conf and reads /var/log/cups/error_log.
+ExecStart=/usr/local/bin/zing-web
+Environment=ZING_WEB_LISTEN=0.0.0.0:8631
+Environment=ZING_WEB_ALLOW=127.0.0.0/8,::1/128,192.168.0.0/16
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+ReadWritePaths=/etc
+
+[Install]
+WantedBy=multi-user.target

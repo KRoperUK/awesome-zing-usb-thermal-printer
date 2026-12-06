@@ -286,7 +286,11 @@ def draw_page(geom, page, slot):
 
 
 def emit(geom, pages, out, copies=1):
-    """Write one label per group of pages. A half layout pairs two pages per label."""
+    """Write one label per group of pages. A half layout pairs two pages per label.
+
+    Returns (frames, rows) written, so the job can log how much paper it used.
+    """
+    frames = rows = 0
     for start in range(0, len(pages), geom.page_split):
         group = pages[start : start + geom.page_split]
         geom_page, canvas = draw_page(geom, group[0], 0)
@@ -299,6 +303,16 @@ def emit(geom, pages, out, copies=1):
         # not repeat the output itself. Ignoring it silently loses copies.
         for _ in range(copies):
             out.write(frame)
+        frames += copies
+        rows += copies * geom_page.pitch_dots
+    return frames, rows
+
+
+def log_usage(geom, frames, rows):
+    """One INFO line per job: CUPS logs it against the job, and zing-web totals it."""
+    sys.stderr.write(
+        "INFO: zing-escpos: %d labels, %.1f mm\n" % (frames, rows * 25.4 / geom.head_dpi)
+    )
 
 
 def parse_options(argv):
@@ -440,7 +454,7 @@ def run(geom, source, tmpdir, copies=1):
         if not pages:
             sys.stderr.write("zing-escpos: no pages rendered\n")
             return 1
-        emit(geom, pages, sys.stdout.buffer, copies)
+        log_usage(geom, *emit(geom, pages, sys.stdout.buffer, copies))
         sys.stdout.buffer.flush()
         return 0
 
@@ -461,7 +475,7 @@ def run(geom, source, tmpdir, copies=1):
         return 1
 
     out = sys.stdout.buffer
-    emit(geom, pages, out, copies)
+    log_usage(geom, *emit(geom, pages, out, copies))
     out.flush()
     return 0
 

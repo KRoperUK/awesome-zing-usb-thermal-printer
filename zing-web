@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""zing-web: a small LAN page for the Zing printer next to its CUPS queue.
+
+Shows the queue, the current geometry and how much paper recent jobs used; switches
+between stock presets, edits the geometry, and prints a test page. Standard library
+only. It runs as root because it writes /etc/zing-escpos.conf and reads the CUPS log,
+so it only answers clients in ZING_WEB_ALLOW and only accepts same-origin POSTs.
+
+    ZING_WEB_LISTEN=0.0.0.0:8631  ZING_WEB_ALLOW=127.0.0.0/8,192.168.0.0/24  ./zing-web
+"""
+
+import datetime
+import html
+import importlib.machinery
+import importlib.util
+import ipaddress
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+FILTER = os.environ.get("ZING_FILTER", "/usr/lib/cups/filter/zing-escpos")
+QUEUE = os.environ.get("ZING_QUEUE", "Zing")
+CUPS_LOG = os.environ.get("ZING_CUPS_LOG", "/var/log/cups/error_log")
+LOG_TAIL_BYTES = 4 * 1024 * 1024
+
+# Keys shown in the form, in order. Everything else keeps its current value.
+FIELDS = [
+    ("label_width_mm", "Width (mm)"),
+    ("label_height_mm", "Label height (mm)"),
+    ("pitch_mm", "Pitch (mm)"),
+    ("head_offset_mm", "Head offset (mm)"),
+    ("tail_feed_mm", "Tail feed (mm)"),
+    ("margin_mm", "Margin (mm)"),
+    ("continuous", "Continuous roll (0/1)"),
+    ("layout", "Layout (full/half)"),
+]
+
+PRESETS = {
+    "labels-100x150": {
+        "label_width_mm": 100,
+        "label_height_mm": 150,
+        "pitch_mm": 153,
+        "head_offset_mm": 10,
+        "tail_feed_mm": 0,
+        "margin_mm": 2,
+        "continuous": 0,
+        "layout": "full",
+    },
+    "roll-50mm": {
+        "label_width_mm": 50,
+        "label_height_mm": 30,
+        "pitch_mm": 40,
+        "head_offset_mm": 0,
+        "tail_feed_mm": 10,
+        "margin_mm": 2,
+        "continuous": 1,
+        "layout": "full",
+    },
+}
+
+USAGE_RE = re.compile(
+    r"^\w \[([^\]]+)\] \[Job (\d+)\] zing-escpos: (\d+) labels, ([\d.]+) mm", re.MULTILINE
+)
+
+
+def load_filter(path=FILTER):
+    loader = importlib.machinery.SourceFileLoader("zing_escpos", path)
+    spec = importlib.util.spec_from_loader("zing_escpos", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def fmt(value):
+    """Config value as text: 50.0 -> 50, words unchanged."""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def write_config(zing, values, path):
+    """Validate, keep the old file as path.prev, then replace it atomically."""
+    merged = dict(zing.DEFAULTS)
+    for key, value in values.items():
+        if key not in zing.DEFAULTS:
+            raise ValueError("unknown setting %r" % key)
+        merged[key] = value if key in zing.WORD_SETTINGS else float(value)
+    zing.Geometry(merged)  # raises ValueError on geometry the filter would refuse
+    body = "# Written by zing-web %s. Keys are documented in zing-escpos.conf.example.\n" % (
+        datetime.datetime.now().isoformat(timespec="seconds")
+    )
+    body += "".join("%s = %s\n" % (k, fmt(v)) for k, v in merged.items())
+    if os.path.exists(path):
+        shutil.copy2(path, path + ".prev")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(body)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+    return merged
+
+
+def test_pdf(width_mm, height_mm, title):
+    """A one-page PDF: border, 5 mm ruler ticks on every edge, and a few lines of text."""
+    pt = 72 / 25.4
+    w, h = width_mm * pt, height_mm * pt
+    ops = ["0.6 w", "1 1 %.2f %.2f re S" % (w - 2, h - 2)]
+    for mm in range(0, int(max(width_mm, height_mm)) + 1, 5):
+        tick = (3 if mm % 10 else 6) * pt
+        if mm <= width_mm:
+            x = mm * pt
+            ops += ["%.2f 0 m %.2f %.2f l S" % (x, x, tick), "%.2f %.2f m %.2f %.2f l S" % (x, h, x, h - tick)]
+        if mm <= height_mm:
+            y = mm * pt
+            ops += ["0 %.2f m %.2f %.2f l S" % (y, tick, y), "%.2f %.2f m %.2f %.2f l S" % (w, y, w - tick, y)]
+    size = max(6.0, min(14.0, w / 14))
+    lines = [title, "%g x %g mm" % (width_mm, height_mm), datetime.datetime.now().strftime("%Y-%m-%d %H:%M")]
+    for i, text in enumerate(lines):
+        safe = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        ops.append("BT /F1 %.1f Tf %.2f %.2f Td (%s) Tj ET" % (size, 8 * pt, h - (12 + i * 6) * pt - size, safe))
+    stream = "\n".join(ops).encode("latin-1", "replace")
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.2f %.2f] /Contents 4 0 R "
+        b"/Resources << /Font << /F1 5 0 R >> >> >>" % (w, h),
+        b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for n, obj in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % n + obj + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    out += b"".join(b"%010d 00000 n \n" % o for o in offsets)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
+
+
+def usage(log_text):
+    """[(when, job, labels, mm)] from the filter's INFO lines, newest first."""
+    rows = [(m[0], int(m[1]), int(m[2]), float(m[3])) for m in USAGE_RE.findall(log_text)]
+    return rows[::-1]
+
+
+def read_log_tail(path=CUPS_LOG):
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(max(0, os.path.getsize(path) - LOG_TAIL_BYTES))
+            return fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def sh(*cmd):
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        return (out.stdout + out.stderr).strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "error: %s" % exc
+
+
+def allowed(addr, networks):
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return any(ip in net for net in networks)
+
+
+def page(zing, conf_path, message=""):
+    values = zing.load_config(conf_path, env={})
+    try:
+        geom = zing.Geometry(values)
+        geom_note = "printable width %.1f mm" % (geom.label_width_dots * 25.4 / geom.head_dpi)
+    except ValueError as exc:
+        geom_note = "INVALID: %s" % exc
+    jobs = usage(read_log_tail())
+    total_mm = sum(j[3] for j in jobs)
+    e = html.escape
+    form = "".join(
+        '<label>%s <input name="%s" value="%s"></label>' % (e(label), key, e(fmt(values[key])))
+        for key, label in FIELDS
+    )
+    presets = "".join(
+        '<button name="preset" value="%s">%s</button>' % (name, e(name)) for name in PRESETS
+    )
+    job_rows = "".join(
+        "<tr><td>%d</td><td>%s</td><td>%d</td><td>%.1f</td></tr>" % (j[1], e(j[0]), j[2], j[3])
+        for j in jobs[:25]
+    )
+    return """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Zing printer</title>
+<style>body{font:15px system-ui,sans-serif;max-width:46rem;margin:1.5rem auto;padding:0 1rem}
+label{display:block;margin:.3rem 0}input{width:7rem}table{border-collapse:collapse}
+td,th{border:1px solid #ccc;padding:.2rem .5rem;text-align:left}pre{background:#f4f4f4;padding:.5rem;white-space:pre-wrap}
+.msg{background:#eef;padding:.5rem}button{margin:.2rem .4rem .2rem 0}</style></head><body>
+<h1>Zing printer</h1>%s
+<h2>Queue</h2><pre>%s</pre>
+<h2>Stock</h2><p>Config: <code>%s</code> (%s)</p>
+<form method="post" action="/preset">%s</form>
+<form method="post" action="/config">%s<button>Save</button></form>
+<h2>Test page</h2><form method="post" action="/test"><button>Print test page</button></form>
+<h2>Paper used</h2><p>%d jobs, %.2f m in the current CUPS log.</p>
+<table><tr><th>Job</th><th>When</th><th>Labels</th><th>mm</th></tr>%s</table>
+</body></html>""" % (
+        '<p class="msg">%s</p>' % e(message) if message else "",
+        e(sh("lpstat", "-p", QUEUE, "-o", QUEUE)),
+        e(conf_path),
+        e(geom_note),
+        presets,
+        form,
+        len(jobs),
+        total_mm / 1000,
+        job_rows,
+    )
+
+
+def make_handler(zing, conf_path, networks):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "zing-web"
+
+        def _guard(self):
+            if not allowed(self.client_address[0], networks):
+                self.send_error(403, "not on the allowed network")
+                return False
+            return True
+
+        def _send(self, body, status=200):
+            data = body.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            if not self._guard():
+                return
+            if urlsplit(self.path).path != "/":
+                self.send_error(404)
+                return
+            self._send(page(zing, conf_path))
+
+        def do_POST(self):
+            if not self._guard():
+                return
+            # Same-origin only: a page elsewhere must not be able to reconfigure the printer.
+            origin = self.headers.get("Origin") or self.headers.get("Referer") or ""
+            if urlsplit(origin).netloc != self.headers.get("Host", ""):
+                self.send_error(403, "cross-origin request refused")
+                return
+            length = min(int(self.headers.get("Content-Length") or 0), 16384)
+            form = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode()).items()}
+            path = urlsplit(self.path).path
+            try:
+                if path == "/preset":
+                    name = form.get("preset", "")
+                    if name not in PRESETS:
+                        raise ValueError("unknown preset %r" % name)
+                    current = zing.load_config(conf_path, env={})
+                    write_config(zing, {**current, **PRESETS[name]}, conf_path)
+                    message = "Switched to %s. Load the matching stock." % name
+                elif path == "/config":
+                    current = zing.load_config(conf_path, env={})
+                    changes = {k: form[k].strip() for k, _ in FIELDS if k in form}
+                    write_config(zing, {**current, **changes}, conf_path)
+                    message = "Saved. The previous file is %s.prev." % conf_path
+                elif path == "/test":
+                    message = print_test(zing, conf_path)
+                else:
+                    self.send_error(404)
+                    return
+            except ValueError as exc:
+                message = "Not saved: %s" % exc
+            self._send(page(zing, conf_path, message))
+
+        def log_message(self, fmt_, *args):
+            sys.stderr.write("zing-web: %s %s\n" % (self.client_address[0], fmt_ % args))
+
+    return Handler
+
+
+def print_test(zing, conf_path):
+    values = zing.load_config(conf_path, env={})
+    width = float(values["label_width_mm"])
+    # A continuous roll has no label height: print a short strip.
+    height = 40.0 if float(values.get("continuous", 0)) else float(values["label_height_mm"])
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as fh:
+        fh.write(test_pdf(width, height, "Zing test page"))
+    try:
+        return sh("lp", "-d", QUEUE, "-t", "zing-web test", fh.name)
+    finally:
+        os.unlink(fh.name)
+
+
+def main():
+    host, _, port = os.environ.get("ZING_WEB_LISTEN", "0.0.0.0:8631").rpartition(":")
+    allow = os.environ.get("ZING_WEB_ALLOW", "127.0.0.0/8,::1/128,192.168.0.0/16")
+    networks = [ipaddress.ip_network(n.strip()) for n in allow.split(",") if n.strip()]
+    conf_path = os.environ.get("ZING_ESCPOS_CONFIG", "/etc/zing-escpos.conf")
+    zing = load_filter()
+    server = ThreadingHTTPServer((host, int(port)), make_handler(zing, conf_path, networks))
+    sys.stderr.write("zing-web: listening on %s:%s\n" % (host, port))
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
