@@ -463,6 +463,8 @@ def test_50mm_roll_example_is_valid_and_centred(zing, tmp_path):
     assert geom.label_width_dots == 584
     assert geom.pitch_dots == 472
     canvas = canvas_for(zing, geom, tmp_path / "p.pbm", 300, 200, fill=(0, 0, 300, 200))
+    # The last 10 mm of every job is blank, so the strip clears the tear bar.
+    assert max(ink_rows(geom, canvas)) < geom.pitch_dots - geom.tail_dots
     bpr = geom.bytes_per_row
     cols = [i for i in range(bpr) if any(canvas[y * bpr + i] for y in range(geom.pitch_dots))]
     # Centred on the 1200-dot head: the same number of blank bytes either side.
