@@ -186,6 +186,26 @@ so the strip stops past the tear bar and can be torn off. The page size chosen i
 does not matter much, because the crop rescales whatever arrives; 100 x 150 mm keeps clients from
 shrinking the page first.
 
+## Web page (optional)
+
+`zing-web` is a small LAN page that sits next to the queue: switch between the
+`labels-100x150` and `roll-50mm` presets, edit the geometry, print a test page sized to
+the current stock, and see how much paper recent jobs used (the filter logs one
+`zing-escpos: N labels, X mm` line per job). Standard library only.
+
+```bash
+sudo install -m 755 zing-web /usr/local/bin/zing-web
+sudo install -m 644 zing-web.service /etc/systemd/system/zing-web.service
+sudo systemctl daemon-reload && sudo systemctl enable --now zing-web
+# then browse to http://PRINTSERVER:8631/
+```
+
+It runs as root (it writes `/etc/zing-escpos.conf` and reads the CUPS log), so it has no
+login but only answers clients inside `ZING_WEB_ALLOW` (default loopback and
+`192.168.0.0/16`) and refuses cross-origin POSTs. Every save is validated against the
+filter's own geometry checks and keeps the previous file as `/etc/zing-escpos.conf.prev`.
+Do not expose it beyond the LAN.
+
 ## Two pages on one label
 
 By default each page gets its own label. With `layout = half`, two pages share

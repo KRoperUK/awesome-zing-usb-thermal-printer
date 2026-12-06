@@ -220,7 +220,7 @@ def test_job_removes_its_temp_directory(zing, tmp_path, monkeypatch):
 
     monkeypatch.setattr(zing.tempfile, "mkdtemp", record)
     monkeypatch.setattr(zing, "page_size", lambda p: zing.PAGE_FALLBACK_PT)
-    monkeypatch.setattr(zing, "emit", lambda geom, page, out, copies: None)
+    monkeypatch.setattr(zing, "emit", lambda geom, page, out, copies: (0, 0))
     monkeypatch.setattr(zing.subprocess, "run", fake_pdftoppm)
 
     src = tmp_path / "job.pdf"
@@ -288,7 +288,8 @@ def run_job(zing, monkeypatch, tmp_path, copies, capture):
 
     monkeypatch.setattr(zing, "page_size", lambda p: zing.PAGE_FALLBACK_PT)
     monkeypatch.setattr(zing.subprocess, "run", fake_pdftoppm)
-    monkeypatch.setattr(zing, "emit", capture)
+    # emit returns (frames, rows) for the usage log line; the stub records and returns none.
+    monkeypatch.setattr(zing, "emit", lambda *a, **k: (capture(*a, **k), (0, 0))[1])
 
     src = tmp_path / "job.pdf"
     src.write_bytes(b"pdf")
