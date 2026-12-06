@@ -26,6 +26,7 @@ Geometry is configuration, not code: see zing-escpos.conf.example. The defaults
 match the stock this was developed against (100 x 150 mm label in a 153 mm pitch).
 """
 
+import copy
 import os
 import shutil
 import subprocess
@@ -43,6 +44,8 @@ DEFAULTS = {
     "pitch_mm": 153.0,  # label plus backing, up to the perforation
     "head_offset_mm": 10.0,  # tear bar to print head, measured on the hardware
     "margin_mm": 2.0,
+    # 1 = continuous roll: fit each page to the full width and feed exactly its length.
+    "continuous": 0.0,
     "tail_feed_mm": 0.0,  # blank paper fed after the content, so a strip clears the tear bar
     "max_dpi": 600.0,
     # One page per label, or two pages sharing one label as halves.
@@ -52,6 +55,9 @@ DEFAULTS = {
 # Settings whose value is a word rather than a number.
 WORD_SETTINGS = {"layout"}
 LAYOUTS = {"full", "half"}
+
+# Resolution of the pass that finds a page's ink before the real render.
+TRIM_PROBE_DPI = 72
 
 PAGE_FALLBACK_PT = (283.0, 425.0)
 
@@ -82,6 +88,7 @@ class Geometry:
         self.pitch_dots = int(round(float(values["pitch_mm"]) * scale))
         self.offset_dots = int(round(float(values["head_offset_mm"]) * scale))
         self.margin_dots = int(round(float(values["margin_mm"]) * scale))
+        self.continuous = bool(float(values["continuous"]))
         self.tail_dots = int(round(float(values["tail_feed_mm"]) * scale))
         self.usable_dots = self.pitch_dots - self.offset_dots - self.tail_dots
         # The height one page may occupy, and the area its content is centred in.
@@ -179,7 +186,7 @@ def needs_rotation(geom, width, height):
     the slot's height and wastes more than half the width.
     """
     slot_w, slot_h = slot_dots(geom)
-    return (width > height) != (slot_w > slot_h)
+    return not geom.continuous and (width > height) != (slot_w > slot_h)
 
 
 def render_dpi(geom, width_pt, height_pt):
@@ -190,6 +197,9 @@ def render_dpi(geom, width_pt, height_pt):
         return geom.head_dpi
     slot_w, slot_h = slot_dots(geom)
     usable_w = slot_w - 2 * geom.margin_dots
+    if geom.continuous:
+        # Only the width is limited: the roll is as long as the page needs.
+        return min(usable_w / (width_pt / 72.0), geom.max_dpi)
     usable_h = slot_h - 2 * geom.margin_dots
     width_in = width_pt / 72.0
     height_in = height_pt / 72.0
@@ -264,19 +274,25 @@ def build_frame(geom, canvas):
 def draw_page(geom, page, slot):
     width, height, bits = read_pbm(page)
     bits, width, height = fit(geom, bits, width, height)
-    return to_canvas(geom, bits, width, height, slot)
+    if geom.continuous:
+        # One job is exactly as long as the page, its margins and the tail feed.
+        geom = copy.copy(geom)
+        geom.pitch_dots = height + 2 * geom.margin_dots + geom.tail_dots
+        geom.offset_dots = 0
+        geom.quadrant_dots = geom.usable_dots = geom.pitch_dots - geom.tail_dots
+    return geom, to_canvas(geom, bits, width, height, slot)
 
 
 def emit(geom, pages, out, copies=1):
     """Write one label per group of pages. A half layout pairs two pages per label."""
     for start in range(0, len(pages), geom.page_split):
         group = pages[start : start + geom.page_split]
-        canvas = draw_page(geom, group[0], 0)
+        geom_page, canvas = draw_page(geom, group[0], 0)
         if len(group) > 1:
             # Combine the halves. A lone final page leaves the other half blank.
-            other = draw_page(geom, group[1], 1)
+            _, other = draw_page(geom, group[1], 1)
             canvas = bytes(a | b for a, b in zip(canvas, other))
-        frame = build_frame(geom, canvas)
+        frame = build_frame(geom_page, canvas)
         # The PPD declares cupsManualCopies, so CUPS hands the count to us and will
         # not repeat the output itself. Ignoring it silently loses copies.
         for _ in range(copies):
@@ -361,11 +377,70 @@ def main(argv=None, env=None):
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def ink_box(bits, width, height):
+    """(x0, y0, x1, y1) of the inked pixels, or None for a blank page."""
+    bpr = (width + 7) // 8
+    rows = [y for y in range(height) if bits[y * bpr : (y + 1) * bpr].strip(b"\x00")]
+    if not rows:
+        return None
+    cols = 0
+    for y in rows:
+        cols |= int.from_bytes(bits[y * bpr : (y + 1) * bpr], "big")
+    used = bpr * 8
+    x0 = used - cols.bit_length()
+    x1 = used - ((cols & -cols).bit_length() - 1)
+    return x0, rows[0], min(x1, width), rows[-1] + 1
+
+
+def render_trimmed(geom, src, tmpdir):
+    """Continuous roll: crop each page to its ink and scale that to the full width.
+
+    Shipping labels arrive with white borders inside the page, which on a 50 mm roll
+    cost a fifth of the width. A coarse pass finds the ink, a second renders only it.
+    """
+    probe = os.path.join(tmpdir, "probe")
+    subprocess.run(["pdftoppm", "-mono", "-r", "%d" % TRIM_PROBE_DPI, src, probe], check=True, capture_output=True)
+    pages = []
+    usable_w = geom.label_width_dots - 2 * geom.margin_dots
+    for n, path in enumerate(sorted(os.path.join(tmpdir, f) for f in os.listdir(tmpdir) if f.startswith("probe")), 1):
+        width, height, bits = read_pbm(path)
+        box = ink_box(bits, width, height)
+        if box is None:
+            continue
+        # One probe pixel of slack each side, so the crop never clips a stroke.
+        x0, y0 = max(box[0] - 1, 0), max(box[1] - 1, 0)
+        x1, y1 = min(box[2] + 1, width), min(box[3] + 1, height)
+        dpi = min(usable_w * TRIM_PROBE_DPI / (x1 - x0), geom.max_dpi)
+        k = dpi / TRIM_PROBE_DPI
+        prefix = os.path.join(tmpdir, "page-%04d" % n)
+        subprocess.run(
+            ["pdftoppm", "-mono", "-singlefile", "-f", str(n), "-l", str(n), "-r", "%.2f" % dpi,
+             "-x", str(int(x0 * k)), "-y", str(int(y0 * k)),
+             "-W", str(min(int((x1 - x0) * k), usable_w)), "-H", str(int((y1 - y0) * k)), src, prefix],
+            check=True, capture_output=True,
+        )
+        pages.append(prefix + ".pbm")
+    return pages
+
+
 def run(geom, source, tmpdir, copies=1):
     src = source or os.path.join(tmpdir, "job.pdf")
     if source is None:
         with open(src, "wb") as fh:
             fh.write(sys.stdin.buffer.read())
+
+    if geom.continuous:
+        try:
+            pages = render_trimmed(geom, src, tmpdir)
+        except subprocess.CalledProcessError as err:
+            sys.stderr.write("zing-escpos: pdftoppm failed: %s\n" % err.stderr.decode(errors="replace"))
+            return 1
+        if not pages:
+            sys.stderr.write("zing-escpos: no pages rendered\n")
+            return 1
+        emit(geom, pages, sys.stdout.buffer, copies)
+        sys.stdout.buffer.flush()
+        return 0
 
     dpi = render_dpi(geom, *page_size(src))
 
