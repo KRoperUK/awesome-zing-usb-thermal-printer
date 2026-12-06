@@ -27,6 +27,8 @@
 *PageSize w4x6/4 x 6 in: "<</PageSize[288 432]/ImagingBBox null>>setpagedevice"
 *PageSize w4x4/4 x 4 in: "<</PageSize[288 288]/ImagingBBox null>>setpagedevice"
 *PageSize w4x2/4 x 2 in: "<</PageSize[288 144]/ImagingBBox null>>setpagedevice"
+*PageSize w50h30/50 x 30 mm: "<</PageSize[142 85]/ImagingBBox null>>setpagedevice"
+*PageSize w50h50/50 x 50 mm: "<</PageSize[142 142]/ImagingBBox null>>setpagedevice"
 *CloseUI: *PageSize
 
 *OpenUI *PageRegion: PickOne
@@ -36,6 +38,8 @@
 *PageRegion w4x6/4 x 6 in: "<</PageSize[288 432]/ImagingBBox null>>setpagedevice"
 *PageRegion w4x4/4 x 4 in: "<</PageSize[288 288]/ImagingBBox null>>setpagedevice"
 *PageRegion w4x2/4 x 2 in: "<</PageSize[288 144]/ImagingBBox null>>setpagedevice"
+*PageRegion w50h30/50 x 30 mm: "<</PageSize[142 85]/ImagingBBox null>>setpagedevice"
+*PageRegion w50h50/50 x 50 mm: "<</PageSize[142 142]/ImagingBBox null>>setpagedevice"
 *CloseUI: *PageRegion
 
 *DefaultImageableArea: w100h150
@@ -44,10 +48,14 @@
 *ImageableArea w4x6: "0 0 288 432"
 *ImageableArea w4x4: "0 0 288 288"
 *ImageableArea w4x2: "0 0 288 144"
+*ImageableArea w50h30: "0 0 142 85"
+*ImageableArea w50h50: "0 0 142 142"
 *PaperDimension w100h150: "283 425"
 *PaperDimension w4x6: "288 432"
 *PaperDimension w4x4: "288 288"
 *PaperDimension w4x2: "288 144"
+*PaperDimension w50h30: "142 85"
+*PaperDimension w50h50: "142 142"
 
 *OpenUI *Resolution: PickOne
 *OrderDependency: 30 AnySetup *Resolution

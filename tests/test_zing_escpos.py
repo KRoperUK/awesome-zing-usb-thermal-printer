@@ -454,3 +454,16 @@ def test_layout_can_be_set_in_the_config(zing, tmp_path):
     values = zing.load_config(str(conf), env={})
     assert values["layout"] == "half"
     assert zing.Geometry(values).page_split == 2
+
+
+def test_50mm_roll_example_is_valid_and_centred(zing, tmp_path):
+    values = zing.load_config(str(FILTER.parent / "zing-escpos.conf.50mm.example"), env={})
+    geom = zing.Geometry(values)
+    # 50 mm rounds down to whole bytes, and one job is exactly one pitch.
+    assert geom.label_width_dots == 584
+    assert geom.pitch_dots == 472
+    canvas = canvas_for(zing, geom, tmp_path / "p.pbm", 300, 200, fill=(0, 0, 300, 200))
+    bpr = geom.bytes_per_row
+    cols = [i for i in range(bpr) if any(canvas[y * bpr + i] for y in range(geom.pitch_dots))]
+    # Centred on the 1200-dot head: the same number of blank bytes either side.
+    assert cols[0] == bpr - 1 - cols[-1]
