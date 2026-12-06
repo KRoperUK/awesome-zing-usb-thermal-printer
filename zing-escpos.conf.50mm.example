@@ -1,10 +1,13 @@
 # Geometry for a 50 mm wide roll of plain continuous thermal paper, loaded centred.
 # Copy to /etc/zing-escpos.conf. See zing-escpos.conf.example for what each key means.
 #
-# There are no labels and no gaps on this stock, so "label" here is just the length of
-# paper one job uses, and the pitch is that length plus the lead-in. Change
-# label_height_mm for longer or shorter strips; keep pitch_mm = label_height_mm +
-# head_offset_mm, so the lead-in blank is what lets the strip clear the tear bar.
+# There are no labels and no gaps on this stock. With continuous = 1 each page is scaled
+# to the full printable width and the job is exactly as long as the page needs, so a
+# 100 x 150 mm shipping label comes out 50 x 75 mm instead of being squeezed into a
+# fixed strip. Each job then feeds tail_feed_mm of blank paper so it stops past the tear
+# bar and can be torn off: that is the head-to-tear-bar distance. head_offset_mm is 0
+# because plain paper has no label edge to align on load.
+# label_height_mm and pitch_mm are only used when continuous = 0.
 
 dpi = 300
 head_dots = 1200
@@ -15,7 +18,9 @@ label_width_mm = 50
 label_height_mm = 30
 pitch_mm = 40
 
-head_offset_mm = 10
+continuous = 1
+head_offset_mm = 0
+tail_feed_mm = 10
 margin_mm = 2
 max_dpi = 600
 layout = full

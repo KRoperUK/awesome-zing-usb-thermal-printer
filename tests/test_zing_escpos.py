@@ -463,7 +463,35 @@ def test_50mm_roll_example_is_valid_and_centred(zing, tmp_path):
     assert geom.label_width_dots == 584
     assert geom.pitch_dots == 472
     canvas = canvas_for(zing, geom, tmp_path / "p.pbm", 300, 200, fill=(0, 0, 300, 200))
+    # The last 10 mm of every job is blank, so the strip clears the tear bar.
+    assert max(ink_rows(geom, canvas)) < geom.pitch_dots - geom.tail_dots
     bpr = geom.bytes_per_row
     cols = [i for i in range(bpr) if any(canvas[y * bpr + i] for y in range(geom.pitch_dots))]
     # Centred on the 1200-dot head: the same number of blank bytes either side.
     assert cols[0] == bpr - 1 - cols[-1]
+
+
+def test_continuous_fits_page_to_width_and_feeds_its_own_length(zing, tmp_path):
+    values = zing.load_config(str(FILTER.parent / "zing-escpos.conf.50mm.example"), env={})
+    geom = zing.Geometry(values)
+    # A 4 x 6 in page rendered to fit the printable width: 100 x 150 mm becomes 50 x 75 mm.
+    dpi = zing.render_dpi(geom, 283, 425)
+    assert dpi == pytest.approx((geom.label_width_dots - 2 * geom.margin_dots) / (283 / 72))
+    page = tmp_path / "p.pbm"
+    width, height = 560, 840
+    pbm(page, width, height, fill=(0, 0, width, height))
+    page_geom, canvas = zing.draw_page(geom, str(page), 0)
+    assert page_geom.pitch_dots == height + 2 * geom.margin_dots + geom.tail_dots
+    rows = ink_rows(page_geom, canvas)
+    # Not rotated, margin above, and the whole tail blank below.
+    assert rows[0] == geom.margin_dots
+    assert rows[-1] == page_geom.pitch_dots - geom.tail_dots - geom.margin_dots - 1
+
+
+def test_ink_box_finds_the_inked_rectangle(zing, tmp_path):
+    page = tmp_path / "p.pbm"
+    pbm(page, 100, 80, fill=(13, 20, 61, 55))
+    width, height, bits = zing.read_pbm(str(page))
+    assert zing.ink_box(bits, width, height) == (13, 20, 61, 55)
+    pbm(page, 100, 80)
+    assert zing.ink_box(zing.read_pbm(str(page))[2], 100, 80) is None
