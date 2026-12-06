@@ -171,6 +171,15 @@ Point `ZING_ESCPOS_CONFIG` at a different file to override the location.
 Wrong `pitch_mm` is the single most common way to get drift, and it looks like a
 mechanical fault rather than a config error.
 
+## 50 mm continuous roll
+
+For a 50 mm wide roll of plain thermal paper (no labels, no gaps, tear it off), copy
+`zing-escpos.conf.50mm.example` to `/etc/zing-escpos.conf` instead. The paper must be loaded
+centred, which is what the filter assumes. A job is one `label_height_mm` strip (30 mm by
+default) plus the `head_offset_mm` lead-in; change `label_height_mm` and keep
+`pitch_mm = label_height_mm + head_offset_mm`. The PPD adds `50 x 30 mm` and `50 x 50 mm` page
+sizes; as with any size, the PDF's own page box decides the scale.
+
 ## Two pages on one label
 
 By default each page gets its own label. With `layout = half`, two pages share
