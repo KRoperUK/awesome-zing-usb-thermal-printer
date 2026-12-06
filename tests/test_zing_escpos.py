@@ -483,9 +483,13 @@ def test_continuous_fits_page_to_width_and_feeds_its_own_length(zing, tmp_path):
     page_geom, canvas = zing.draw_page(geom, str(page), 0)
     assert page_geom.pitch_dots == height + 2 * geom.margin_dots + geom.tail_dots
     rows = ink_rows(page_geom, canvas)
-    # Not rotated, margin above, and the whole tail blank below.
-    assert rows[0] == geom.margin_dots
-    assert rows[-1] == page_geom.pitch_dots - geom.tail_dots - geom.margin_dots - 1
+    # Not rotated. The tail sits at the canvas top, which build_frame sends last, so the
+    # blank feed comes out after the content.
+    assert rows[0] == geom.tail_dots + geom.margin_dots
+    assert rows[-1] == page_geom.pitch_dots - geom.margin_dots - 1
+    frame = zing.build_frame(page_geom, canvas)
+    body = frame[len(frame) - page_geom.tail_dots * geom.bytes_per_row :]
+    assert not body.strip(b"\x00")
 
 
 def test_ink_box_finds_the_inked_rectangle(zing, tmp_path):

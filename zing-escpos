@@ -278,7 +278,9 @@ def draw_page(geom, page, slot):
         # One job is exactly as long as the page, its margins and the tail feed.
         geom = copy.copy(geom)
         geom.pitch_dots = height + 2 * geom.margin_dots + geom.tail_dots
-        geom.offset_dots = 0
+        # build_frame sends the canvas bottom row first, so the tail goes at the top
+        # of the canvas to come out of the printer last, after the content.
+        geom.offset_dots = geom.tail_dots
         geom.quadrant_dots = geom.usable_dots = geom.pitch_dots - geom.tail_dots
     return geom, to_canvas(geom, bits, width, height, slot)
 
